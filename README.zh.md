@@ -1,12 +1,14 @@
 # dsh-tier-router — 分层模型路由 for DeepSeek Harness
 
+[![version](https://img.shields.io/badge/version-0.5.1-blue.svg)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![dsh-plugin](https://img.shields.io/badge/dsh-plugin-ready-4B32C3)](https://github.com/topics/dsh-plugin)
 
-按任务难度分层路由模型：**强档（默认 deepseek-v4-pro）负责规划 / 架构 / 评审**，
-**弱档（默认 deepseek-v4-flash）负责日常编码实现**，并支持每档回退链与按任务强度
-自动选择思考强度。灵感来自 Claude Code 的
-在 DeepSeek Harness 里用官方机制实现，并扩展了难度升级门、失败自动升级与 subagent 分层。
+按任务难度分层路由模型：**强档（默认 deepseek-v4-pro）负责规划、架构和评审**，
+**弱档（默认 deepseek-v4-flash）负责日常实现**。插件同时提供每档回退链、按任务强度
+选择思考等级、确定性安全守卫、按 provider 的峰谷调度和有界角色化编排。路由方式参考
+Claude Code 的 advisor 与计划/执行工作流，并通过 DeepSeek Harness 的 agent、command、
+tool、settings 和生命周期 API 实现。
 
 [English](README.md) · 中文
 
@@ -21,10 +23,11 @@ flowchart LR
       HW --> API["api-proxy 选择层"]
       API --> STEP["每步模型 = header 档位"]
     end
-    subgraph child["子代理（agent/request 直改）"]
-      W["tier_worker 派发"] -->|"agentOptions 注入"| C["子代理"]
-      C --> AR["agent/request 瀑布"]
-      AR -->|"按档位替换 provider/model"| STEP2["子代理步骤"]
+    subgraph child["子代理（首步前预留路由）"]
+      W["tier_worker"] -->|"agentOptions + tier descriptor"| C["一次性 child"]
+      D["tier_delegate"] -->|"稳定 child ID + route policy"| CC["continuable child"]
+      C --> STEP2["子代理模型步骤"]
+      CC --> STEP2
     end
     G["tools/pre-execute 守卫"] -.->|"弱档 + 高危模式"| DENY["deny + 升级提示"]
     E["agent/error 连续失败"] -.->|"阈值内"| ESC["临时强档（TTL）"]
@@ -70,7 +73,11 @@ sequenceDiagram
   `tier_configure` 工具可修改任意已注册 provider / model、让强档跟随会话模型选择，并配置
   有序回退链。配置持久化于 `tier-router` settings 命名空间，传 `sessionOnly: true` 可只改内存。
 - **WebUI 设置页**：Tier routing 页面可配置 provider、模型、思考强度、跟随会话、回退链、
-  路由模式和子代理策略；可用时使用实时模型目录，目录不可用时保留自定义路由。
+  路由模式、子代理策略和 DeepSeek 高峰调度；可用时使用实时模型目录，目录不可用时保留自定义路由。
+- **按 Provider 的峰谷调度**：可选地在模型请求前等待高峰结束。默认 provider 列表为
+  `deepseek-official`，也可在 WebUI 中加入跟随同一价格的中转站精确 ID。每一步按实际 provider 判断，
+  因此 fallback 到不匹配的 provider 后不会暂停。默认只作用于 Tier 接管的会话，也可改为所有匹配
+  provider 的 Tier 会话。`/tier peak inherit|on|off` 通过 session event log 持久化当前对话覆盖。
 - **高危升级门（确定性守卫）**：当执行档为弱档时，`tools/pre-execute` 拦截高危工具调用，
   要求先切到强档再执行，不依赖模型自觉。守卫规则（纯逻辑 `lib/pure.js`，单元测试覆盖）：
   - `rm -rf` 全拼写：合并参数（`-rf`）、拆分参数（`-r -f`）、大小写（`-R`）、长参数
@@ -83,11 +90,120 @@ sequenceDiagram
   - 散文不误伤：`echo rm -rf`、`grep sudo` 之类不触发（锚定命令位置）。
 - **subagent 分层**：`tier_worker` 按档派发子代理（`agentOptions` 注入模型），支持
   `outputSchema`（结构化结果）、`toolFilter`（限制子代理工具）、`maxDepth`（深度上限）、
-  `persona`（子代理人格）、`background`（jobs 后台执行）；`/tier subagent
-  <inherit|cheap|strong>` 也会在普通 `subagent` 与 `subagent_fork` 的首个请求前应用
-  对应路由。自动升级始终受 TTL 限制，不会永久覆盖 worker 显式选择的档位。
+  `persona`（子代理人格）、`background`（jobs 后台执行）。
+- **角色化并行委派**：`tier_delegate` 以 `explorer`、`implementer`、`analyst`、`verifier`
+  运行彼此独立、可继续的 child，并显式声明模型档位、作用域、验收条件、并发预算和生命周期控制。
+  参考来源、角色边界、任务契约与确定性安全模型见[编排设计](#编排设计)。
 - **难度升级规则注入**：向系统提示词注入升级门（歧义未消、架构 / 安全 / 数据完整性、
   两次失败、收尾高风险等条件），模型在决策点调用 `tier_advisor` / `tier_review`。
+
+## 编排设计
+
+`tier_delegate` 采用 manager-style 编排：父代理拆分任务，把彼此独立且有边界的任务包交给
+专用 child，并负责汇总证据和最终决策。child 不继续委派，也不会以对等代理方式共同协商计划。
+
+### 参考设计
+
+本设计吸收以下代理系统的通用原则，但不复制其运行时模型：
+
+| 参考 | 采用的思路 | 本项目的适配 |
+| --- | --- | --- |
+| [OpenAI Agents orchestration](https://developers.openai.com/api/docs/guides/agents/orchestration) | manager 统筹 worker、显式 handoff | 父代理始终保留所有权；child 返回证据，而不是接管对话 |
+| [Claude Code subagents](https://code.claude.com/docs/en/sub-agents) | 聚焦的角色指令和受限工具集 | tool filter 之外还有确定性 pre-execute 守卫，不只依赖提示词服从 |
+| [CrewAI effective agents](https://docs.crewai.com/en/guides/agents/crafting-effective-agents) | 区分角色、目标、工作方法和预期输出 | 每个角色固定工作步骤、停止条件和证据化输出契约 |
+
+### 设计原则
+
+1. **只委派独立工作。** 在支持 DAG 调度前拒绝任务依赖；请求批次和已有活动批次中重叠的写入范围都会被拒绝。
+2. **使用足够且成本最低的档位。** 事实探索和有界实现默认 `cheap`；复杂分析和独立验证默认 `strong`。
+3. **显式声明权限。** 每个任务包声明目标、角色、可选 `readScope`、implementer `writeScope`、验收条件、token 预算和超时。
+4. **实现与验证分离。** verifier 把上游摘要视为待验证声明，独立检查受影响范围和已有验证证据。
+5. **在提示词之外执行策略。** 角色工具 allowlist、本地路径 scope、writer 冲突准入、冷恢复拒绝和生命周期所有权都是确定性运行时检查。
+6. **父代理对结果负责。** child 报告只是父代理的证据，不代表自动合并、自动批准或最终用户结论。
+
+### 角色矩阵
+
+| 角色 | 默认档位 | 主要职责 | 文件权限 | 必须返回 | 适用场景 |
+| --- | --- | --- | --- | --- | --- |
+| `explorer` | `cheap` | 映射文件、入口、调用方、状态变化、测试和配置事实 | 只读；声明时受本地 `readScope` 限制 | 事实、`path:line` 证据、受影响组件、未知项和后续建议 | 父代理决策前需要建立代码事实地图 |
+| `implementer` | `cheap` | 按项目既有模式完成一个有界变更 | 仅在 `writeScope` 内 `write`/`edit`；可读 `readScope + writeScope` | 变更文件、行为变化、实际验证、失败检查、剩余工作和回滚风险 | 变更可独立完成且写入范围不重叠 |
+| `analyst` | `strong` | 解释根因，或评估设计方案与取舍 | 只读；声明时受本地 `readScope` 限制 | 假设、支持/反对证据、替代方案、建议和未解决风险 | 问题需要推理，而不只是查找文件 |
+| `verifier` | `strong` | 独立判断声明和验收条件是否有证据支持 | 只读；不能执行 shell；检查代码与已有验证证据 | `pass`、`pass-with-risk`、`fail` 或 `blocked`，以及发现和必修项 | 实现声明需要独立的收尾检查 |
+
+### 任务契约与安全边界
+
+任务包示例：
+
+```json
+{
+  "id": "verify-auth",
+  "role": "verifier",
+  "task": "检查认证回归修复",
+  "readScope": ["lib/auth/**", "tests/auth/**"],
+  "acceptance": ["确认失败路径已有覆盖", "列出未验证声明"],
+  "maxTokens": 16000,
+  "timeoutMs": 900000
+}
+```
+
+- 省略 `readScope` 时为兼容性保留全工作区本地读取；`readScope: []` 禁止本地读取。
+- implementer 的有效读取范围包含 `writeScope`；只有 implementer 拥有 `write` 和 `edit`。
+- 本地 `read`、`grep`、`glob` 和图片路径都会检查 scope；拒绝父目录穿透、符号链接和 Windows junction 穿透。
+- HTTP(S) 图片和持久化上传图片引用属于本地 `readScope` 之外的外部输入；`file:` URL 和畸形附件字符串仍按本地输入处理。
+- 角色 child 不能使用 shell、未知工具、`tier_route` 或 `tier_escalate_effort`；verifier 只能检查已有命令/测试证据，不能声称自己运行过。
+- 缺失、损坏或无法恢复的 child descriptor 会 fail-closed，父代理必须用有效角色和 scope 重新派发。
+- `tier_batch_status` 查看生命周期和 fallback；`tier_batch_cancel` 只能取消调用父代理自己拥有的任务。
+
+### 功能范围
+
+**当前可用**
+
+- 角色/任务契约、四个内建角色、continuable child、有界并行准入和稳定 child ID。
+- writer 冲突检查、batch 生命周期、状态/取消工具、并发/token/超时预算和 fallback 诊断。
+- 确定性路径/工具守卫、child 冷恢复 fail-closed 和 provider 感知调度。
+
+**当前未包含**
+
+- 自动任务依赖图、跨进程 batch 恢复、child 横向通信和版本化 artifact 交换。
+- Git worktree/集成自动化、Council 评议、自定义角色、自动角色/tier 选择和历史成本/成功率估算。
+
+## 峰谷调度
+
+峰谷调度在每个模型 step 之前重新判断，而不是永久绑定到某个对话。因此 fallback 切换实际
+provider 后，当前对话可以自动进入或退出峰谷等待。
+
+### 判定顺序
+
+1. 全局峰谷调度必须已启用，并且当前时间处于已配置的高峰窗口。
+2. 当前 step 的实际 provider 必须精确命中 `peakScheduleProviders`。
+3. `/tier peak off` 对当前对话禁用等待；`/tier peak on` 对 provider 合格的当前对话启用等待。
+4. 使用 `inherit` 时，`peakScheduleScope=routed` 要求会话已由 Tier Router 接管；`providers` 接受所有 provider 匹配的 Tier 会话。
+
+会话覆盖保存为 `tier/peak-schedule` event，恢复对话后仍然有效。处于闲时窗口时，所有会话
+都会直接继续。
+
+### 会话矩阵
+
+下表假设 `deepseek-official` 已加入 `peakScheduleProviders`，并且除明确设置会话覆盖的行外，
+使用默认 `routed` 范围。
+
+| 会话类型 | 实际 provider | 是否等待 |
+| --- | --- | --- |
+| `tier auto/strong/cheap` | `deepseek-official` | 是 |
+| `tier auto/strong/cheap` | 其他 provider | 否 |
+| `tier off` | `deepseek-official` | 否 |
+| delegated main | `deepseek-official` | 否 |
+| `tier_worker` / delegate child | `deepseek-official` | 是 |
+| 手动选择 DeepSeek、未被 Tier Router 接管 | `deepseek-official` | 否 |
+| 任意会话执行 `/tier peak on` | `deepseek-official` | 是 |
+| 任意会话执行 `/tier peak off` | 任意 provider | 否 |
+
+### 配置方式
+
+- WebUI 配置全局开关、`routed | providers` 范围、精确 provider ID、行为、时区和高峰窗口。
+- provider ID 使用精确匹配；只有遵循相同价格时段的中转站才应加入列表。
+- `/tier peak status` 查看当前对话的覆盖模式和适用状态。
+- `/tier peak inherit|on|off` 只修改当前对话。
 
 ## 安装
 
@@ -124,7 +240,8 @@ preset（standard 副本 + `- id: tier-routing / name: dsh-tier-router` 行）�
    - 两个 tier 各自的 provider/model/effort
    - `diag:` 行为非空的实时计数器
 4. 该会话里必须能调用 `tier_status` / `tier_route` / `tier_configure` /
-   `tier_advisor` / `tier_review` / `tier_worker` 六个工具。
+   `tier_advisor` / `tier_review` / `tier_worker` / `tier_delegate` /
+   `tier_batch_status` / `tier_batch_cancel` 等工具。
 5. 廉价档执行期间，高危命令（如 `rm -rf`、`sudo …`）必须被守卫拒绝并给出升级提示。
 6. `/tier set strong <provider> <model> [effort]` 必须回复 `Saved to
    tier-router settings.` 且重启后仍然生效。
@@ -147,6 +264,7 @@ preset（standard 副本 + `- id: tier-routing / name: dsh-tier-router` 行）�
 /tier models                                # 列出已注册 provider 与其模型
 /tier set <strong|cheap> <provider> <model> [effort]
 /tier subagent <inherit|cheap|strong>       # 子代理全局档位策略
+/tier peak <status|inherit|on|off>             # 查看或覆盖本会话峰谷调度
 /tier review <评审焦点>                       # 强档模型评审
 ```
 
@@ -171,7 +289,10 @@ Tiered model routing
 | `tier_review` | 强档评审：变更集 + 验证结果 → 判定与分级问题 |
 | `tier_route` | 设置**本会话**档位（strong/cheap/auto/delegated/off，可选持久化） |
 | `tier_configure` | 重配任意档位的 provider/model/effort 与 subagent 策略 |
-| `tier_worker` | 按档派发子代理执行有界任务包；支持 outputSchema / toolFilter / maxDepth / persona |
+| `tier_worker` | 按档派发一次性子代理执行有界任务包；支持 outputSchema / toolFilter / maxDepth / persona |
+| `tier_delegate` | 创建角色化、可继续子代理的受跟踪批次；应用准入、token 与超时预算 |
+| `tier_batch_status` | 查看调用方拥有的 batch/node 生命周期、路由、时间、摘要、错误和 fallback 次数 |
+| `tier_batch_cancel` | 取消排队节点，或异步中断调用方拥有的运行中 child |
 | `tier_status` | 只读诊断：全局与本会话档位、升级状态、监听器计数器、生效档位 |
 
 ## 配置
@@ -191,8 +312,8 @@ Tiered model routing
 ## 测试
 
 ```sh
-npm test        # node:test — 20 个用例：守卫正反矩阵、档位决策优先级、per-session 覆盖
-npm run check   # 语法检查 lib/index.js 与 lib/pure.js
+npm test        # node:test — 122 个用例：路由、子代理安全、守卫、回退、高峰调度、编排、打包与 runtime smoke 覆盖
+npm run check   # 语法检查入口及所有 lib runtime/adapter 模块
 ```
 
 会话内严格多轮实测（动态插件形态）记录：

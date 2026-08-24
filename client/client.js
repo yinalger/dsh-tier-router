@@ -128,6 +128,24 @@ const zh = {
   cmdRunning: '正在生成路由状态…',
   cmdFailed: '命令失败',
   customSuffix: '（未在目录中）',
+  peakSchedule: '峰谷调度',
+  peakScheduleHint: '仅限制下方勾选的 provider，并按当前 step 实际 provider 判断。北京时间周一至周五高峰：09:00-12:00、14:00-18:00；其余时间为空闲时段。暂停在当前 step 完成后的下一次模型请求前生效，并在空闲时段自动继续。',
+  peakEnabled: '启用高峰调度',
+  peakScope: '生效范围',
+  peakScopeRouted: '仅 Tier 路由接管的会话',
+  peakScopeProviders: '所有匹配 Provider 的 Tier 会话',
+  peakProviders: '适用 Provider',
+  peakProvidersHint: '精确匹配 provider ID；可包含跟随同一峰谷定价的中转站。',
+  peakProviderIds: 'Provider ID（逗号分隔，可自定义）',
+  peakAction: '高峰行为',
+  peakPause: '暂停并在空闲时段继续',
+  peakContinue: '继续执行，仅检测状态',
+  peakWindows: '高峰时段（周一至周五，北京时间）',
+  start: '开始',
+  end: '结束',
+  currentStage: '当前阶段（北京时间）',
+  stagePeak: '高峰',
+  stageValley: '空闲',
 }
 
 const en = {
@@ -171,6 +189,24 @@ const en = {
   cmdRunning: 'Gathering routing state…',
   cmdFailed: 'Command failed',
   customSuffix: ' (not in catalog)',
+  peakSchedule: 'Peak/off-peak scheduling',
+  peakScheduleHint: 'Applies only to selected providers and checks the actual provider for each step. Beijing weekday peak periods are 09:00-12:00 and 14:00-18:00; every other time is off-peak. Pausing takes effect before the next model step and automatically continues off-peak.',
+  peakEnabled: 'Enable peak scheduling',
+  peakScope: 'Schedule scope',
+  peakScopeRouted: 'Tier-routed sessions only',
+  peakScopeProviders: 'All matching-provider tier sessions',
+  peakProviders: 'Applicable providers',
+  peakProvidersHint: 'Exact provider IDs; include relays that follow the same peak pricing schedule.',
+  peakProviderIds: 'Provider IDs (comma-separated; custom values allowed)',
+  peakAction: 'Peak behavior',
+  peakPause: 'Pause and continue off-peak',
+  peakContinue: 'Continue, detect only',
+  peakWindows: 'Peak periods (weekdays, Beijing time)',
+  start: 'Start',
+  end: 'End',
+  currentStage: 'Current stage (Beijing time)',
+  stagePeak: 'Peak',
+  stageValley: 'Off-peak',
 }
 
 const DEFAULTS = {
@@ -186,6 +222,15 @@ const DEFAULTS = {
   cheapFollowSession: false,
   cheapFallback: [],
   subagentPolicy: 'inherit',
+  peakScheduleEnabled: false,
+  peakScheduleScope: 'routed',
+  peakScheduleProviders: ['deepseek-official'],
+  peakScheduleAction: 'pause',
+  peakScheduleTimezone: 'Asia/Shanghai',
+  peakWindows: [
+    { days: [1, 2, 3, 4, 5], start: '09:00', end: '12:00' },
+    { days: [1, 2, 3, 4, 5], start: '14:00', end: '18:00' },
+  ],
 }
 
 function cloneDefault() {
@@ -193,6 +238,7 @@ function cloneDefault() {
     ...DEFAULTS,
     strongFallback: DEFAULTS.strongFallback.map((f) => ({ ...f })),
     cheapFallback: DEFAULTS.cheapFallback.map((f) => ({ ...f })),
+    peakScheduleProviders: [...DEFAULTS.peakScheduleProviders],
   }
 }
 
@@ -203,6 +249,21 @@ function tierLabel(t) {
 function chainText(chain) {
   if (!Array.isArray(chain) || chain.length === 0) return '—'
   return chain.map((f) => f.provider + '/' + f.model + '@' + f.reasoningEffort).join(' -> ')
+}
+
+function peakStageAt(now, windows) {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now)
+  const values = {}
+  for (const part of parts) values[part.type] = part.value
+  const day = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 }[values.weekday]
+  const minutes = Number(values.hour) * 60 + Number(values.minute)
+  for (const window of Array.isArray(windows) ? windows : []) {
+    const start = /^([01]\d|2[0-3]):[0-5]\d$/.test(window.start || '') ? Number(window.start.slice(0, 2)) * 60 + Number(window.start.slice(3, 5)) : null
+    const end = /^([01]\d|2[0-3]):[0-5]\d$/.test(window.end || '') ? Number(window.end.slice(0, 2)) * 60 + Number(window.end.slice(3, 5)) : null
+    if (!Array.isArray(window.days) || start === null || end === null || start === end || window.days.indexOf(day) === -1) continue
+    if (start < end ? minutes >= start && minutes < end : minutes >= start || minutes < end) return 'peak'
+  }
+  return 'valley'
 }
 
 // ---- catalog-aware select helpers -----------------------------------------
@@ -260,6 +321,7 @@ function TierSection({ t, api, remote }) {
   const [catalog, setCatalog] = useState({ groups: {}, loaded: false, fail: null })
   const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState(null)
+  const [pricingNow, setPricingNow] = useState(() => new Date())
 
   const loadCatalog = useCallback(async () => {
     try {
@@ -319,6 +381,11 @@ function TierSection({ t, api, remote }) {
     return () => clearInterval(id)
   }, [state.status, load])
 
+  useEffect(() => {
+    const id = setInterval(() => setPricingNow(new Date()), 60000)
+    return () => clearInterval(id)
+  }, [])
+
   const patch = () => (draft === null ? {} : { ...draft })
 
   const save = async () => {
@@ -355,6 +422,25 @@ function TierSection({ t, api, remote }) {
   }
 
   // ---- chain editing helpers ----------------------------------------------
+
+  const togglePeakProvider = (provider, checked) => {
+    setDraft((d) => {
+      if (d === null) return d
+      const current = Array.isArray(d.peakScheduleProviders) ? d.peakScheduleProviders : []
+      const next = checked ? [...new Set([...current, provider])] : current.filter((item) => item !== provider)
+      return { ...d, peakScheduleProviders: next }
+    })
+  }
+
+  const setPeakWindow = (index, field, value) => {
+    setDraft((d) => {
+      if (d === null) return d
+      const windows = (d.peakWindows || []).map((w) => ({ ...w }))
+      if (!windows[index]) return d
+      windows[index][field] = value
+      return { ...d, peakWindows: windows }
+    })
+  }
 
   const setChainRow = (chainKey, index, field, value) => {
     setDraft((d) => {
@@ -466,6 +552,13 @@ function TierSection({ t, api, remote }) {
     const disabled = saving
     const fs = d.strongFollowSession
     const dimActive = disabled ? { opacity: 0.55 } : {}
+    const peakProviderOptions = [...new Set([
+      ...Object.keys(catalog.groups),
+      d.strongProvider, d.cheapProvider,
+      ...(d.strongFallback || []).map((item) => item.provider),
+      ...(d.cheapFallback || []).map((item) => item.provider),
+      ...(d.peakScheduleProviders || []),
+    ].filter(Boolean))].sort()
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
       // status
       h('div', { style: cardStyle },
@@ -525,6 +618,52 @@ function TierSection({ t, api, remote }) {
         h('option', { value: 'cheap' }, 'cheap'),
         h('option', { value: 'strong' }, 'strong')),
         h('div', { style: { ...noteStyle, marginTop: 8, lineHeight: '20px' } }, t('subagentHint'))),
+      // DeepSeek official peak/off-peak scheduling
+      h('div', { style: cardStyle },
+        h('p', { style: groupHeadStyle }, t('peakSchedule')),
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', margin: '10px 0', padding: '8px 10px', border: '1px solid ' + T.border, borderRadius: 6 } },
+          h('span', { style: { fontSize: 12, color: T.textSecondary } }, t('currentStage')),
+          h('strong', { style: { fontSize: 13, color: peakStageAt(pricingNow, d.peakWindows) === 'peak' ? T.warn : T.success } }, peakStageAt(pricingNow, d.peakWindows) === 'peak' ? t('stagePeak') : t('stageValley'))),
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, margin: '8px 0', cursor: disabled ? 'default' : 'pointer' } },
+          h('input', {
+            type: 'checkbox', checked: d.peakScheduleEnabled === true, disabled: disabled,
+            onChange: (e) => setField('peakScheduleEnabled', e.target.checked),
+            style: { width: 15, height: 15, accentColor: T.primaryBtn },
+          }),
+          h('span', { style: { fontSize: 13, color: T.text } }, t('peakEnabled'))),
+        h('label', { style: { ...labelStyle, marginTop: 10 } }, t('peakScope')),
+        h('select', { value: d.peakScheduleScope || 'routed', disabled: disabled, onChange: (e) => setField('peakScheduleScope', e.target.value), style: inputStyle },
+          h('option', { value: 'routed' }, t('peakScopeRouted')),
+          h('option', { value: 'providers' }, t('peakScopeProviders'))),
+        h('label', { style: { ...labelStyle, marginTop: 12 } }, t('peakProviders')),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 6 } },
+          peakProviderOptions.map((provider) => h('label', { key: provider, style: { display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, fontSize: 12, color: T.textSecondary } },
+            h('input', { type: 'checkbox', checked: (d.peakScheduleProviders || []).includes(provider), disabled: disabled, onChange: (e) => togglePeakProvider(provider, e.target.checked), style: { width: 14, height: 14, accentColor: T.primaryBtn } }),
+            h('span', { style: { overflowWrap: 'anywhere' } }, provider)))),
+        h('label', { style: { display: 'block', marginTop: 8 } },
+          h('span', { style: labelStyle }, t('peakProviderIds')),
+          h('input', {
+            value: (d.peakScheduleProviders || []).join(', '), disabled: disabled,
+            onChange: (e) => setField('peakScheduleProviders', [...new Set(e.target.value.split(',').map((item) => item.trim()).filter(Boolean))]),
+            style: inputStyle,
+          })),
+        h('div', { style: noteStyle }, t('peakProvidersHint')),
+        h('label', { style: { ...labelStyle, marginTop: 10 } }, t('peakAction')),
+        h('select', {
+          value: d.peakScheduleAction || 'pause', disabled: disabled || d.peakScheduleEnabled !== true,
+          onChange: (e) => setField('peakScheduleAction', e.target.value),
+          style: { ...inputStyle, cursor: disabled ? 'default' : 'pointer' },
+        },
+        h('option', { value: 'pause' }, t('peakPause')),
+        h('option', { value: 'continue' }, t('peakContinue'))),
+        h('label', { style: { ...labelStyle, marginTop: 12 } }, t('peakWindows')),
+        (d.peakWindows || []).map((window, index) => h('div', {
+          key: 'peak-window-' + index,
+          style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 6 },
+        },
+        h('label', null, h('span', { style: labelStyle }, t('start')), h('input', { type: 'time', value: window.start || '', disabled: disabled, onChange: (e) => setPeakWindow(index, 'start', e.target.value), style: inputStyle })),
+        h('label', null, h('span', { style: labelStyle }, t('end')), h('input', { type: 'time', value: window.end || '', disabled: disabled, onChange: (e) => setPeakWindow(index, 'end', e.target.value), style: inputStyle })))),
+        h('div', { style: { ...noteStyle, marginTop: 10, lineHeight: '20px' } }, t('peakScheduleHint'))),
       actionsRow,
       notice === null ? null : h('p', { style: { margin: 0, fontSize: 13, color: notice.kind === 'ok' ? T.success : T.error } }, notice.text),
       h('p', { style: noteStyle }, t('editNote')),

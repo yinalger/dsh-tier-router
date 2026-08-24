@@ -1,6 +1,61 @@
 # Changelog
 
 All notable changes to dsh-tier-router are documented here.
+
+## [0.5.1] - 2026-08-24
+
+### Added
+- **Role-based orchestration**: `tier_delegate` creates independent continuable `explorer`,
+  `implementer`, `analyst`, and `verifier` children with explicit tiers, role contracts, tool
+  filters, stable child IDs, bounded parallel admission, and partial-failure reporting.
+- **Batch lifecycle and budgets**: `tier_batch_status` and `tier_batch_cancel` expose parent-owned
+  node state, routes, timing, summaries, errors, fallback counts, cancellation, and interruption.
+  Global/batch/strong concurrency plus per-child token and timeout limits bound execution.
+- **Provider-aware peak scheduling**: configurable exact provider IDs, `routed | providers` scope,
+  timezone/windows/action controls, and per-conversation `/tier peak inherit|on|off|status`
+  overrides persisted in the session event log. Scheduling follows the actual provider on every
+  step, including fallback transitions and routed children.
+- Focused runtime suites for child policy, orchestration validation/lifecycle, routing state,
+  peak scheduling, fallback, recovery, cancellation, and package composition.
+
+### Changed
+- Split the former monolithic runtime into focused orchestration, routing, peak-schedule, safety,
+  command, and tool-adapter modules; `lib/index.js` is now the composition root while public tool
+  names, routing modes, configuration keys, and existing command behavior remain compatible.
+- Expanded the WebUI settings card with peak scheduling provider/scope controls and orchestration
+  concurrency, token, and timeout limits. Custom relay provider IDs remain supported.
+- Strengthened all four role prompts with distinct workflows, stop conditions, evidence rules,
+  verifier verdicts, and role-specific output contracts. Missing acceptance criteria now default
+  to explicit completion state, evidence, and unresolved items.
+- Expanded syntax checks to every shipped module and raised the suite to 122 tests, including 48
+  end-to-end plugin smoke tests.
+- Updated the DSH tools development dependency and added `pnpm-lock.yaml` for reproducible installs.
+
+### Fixed
+- Continuable-child startup timeout now covers materialization; cancellation/timeout cannot be
+  overwritten by a late `running` transition, and late children are interrupted.
+- Writer admission now covers queued and active batches, rejects normalized parent traversal, and
+  conservatively blocks overlapping write scopes.
+- Peak waiters re-check enabled/action/provider/scope policy after settings changes, release on
+  abort or plugin disposal, and correctly enter or leave waiting when fallback changes provider.
+- One-shot workers encode tier identity before their first turn, closing the first-call guard gap;
+  explicit cheap children may be temporarily promoted to strong and retry guarded work.
+- High-impact classification now covers additional destructive spellings, runner wrappers, bash,
+  PowerShell, generic command runners, credential paths, and sensitive files while preserving
+  benign commands and prose.
+
+### Security
+- Role children use deterministic tool allowlists: read-only roles cannot write; implementers may
+  call `write`/`edit` only in `writeScope`; shell, unknown tools, and child routing mutations are
+  denied. Verifiers inspect existing validation evidence without shell execution.
+- Declared local `readScope` is enforced for read/search/image tools. Workspace-wide searches,
+  parent traversal, symlink/Windows-junction escape, out-of-scope paths, and disguised local image
+  references are denied; implementers can read their declared write scope.
+- Missing, malformed, or unrecoverable child descriptors fail closed instead of dropping policy.
+  Child guard classification failures also deny, while main-agent classification remains fail-open.
+- HTTP(S) images and durable uploaded-image references are treated as explicit external inputs;
+  `file:` URLs and malformed attachment-like strings remain subject to local scope checks.
+
 ## [0.5.0] - 2026-08-20
 
 ### Added

@@ -1,7 +1,7 @@
 // Runtime smoke test: loads the real bundle with a fully mocked Cordis
 // context, runs apply(), and exercises every tool/command/listener path,
-// including the v0.5.0 additions (fallback chains, task-intensity effort,
-// followSession strong tier, effort validation against model metadata).
+// including the v0.5.1 additions (peak scheduling, role-based orchestration,
+// lifecycle budgets, fallback diagnostics, and modular runtime adapters).
 // Run with: node --test tests/
 
 import { test } from 'node:test'
@@ -56,6 +56,9 @@ function makeContext(options = {}) {
     subagents: {
       list: () => ['spawn'],
       started: [],
+      continuableStarted: [],
+      interrupts: [],
+      interrupt(childId, authority) { this.interrupts.push({ childId, authority }) },
       async start(name, request) {
         const localAgent = makeAgent('worker-' + this.started.length, 'subagent')
         this.started.push({ name, request })
@@ -64,6 +67,10 @@ function makeContext(options = {}) {
           result: Promise.resolve({ output: [{ type: 'text', text: 'worker-ok' }], stopReason: 'stop' }),
           dispose: async () => {},
         }
+      },
+      async startContinuable(spec) {
+        this.continuableStarted.push(spec)
+        return { childId: spec.childId || ('continuable-' + this.continuableStarted.length), messageId: 'message-' + this.continuableStarted.length }
       },
     },
     agents: { get: () => null },
@@ -84,6 +91,7 @@ function makeContext(options = {}) {
             cheapFollowSession: false,
             cheapFallback: [{ provider: 'deepseek-official', model: 'deepseek-v4-flash', reasoningEffort: 'high' }],
             subagentPolicy: 'inherit',
+            ...(options.settings || {}),
           }),
           watch: () => () => {},
           update: async (patch) => { this.updates.push(patch) },
@@ -110,7 +118,7 @@ test('apply() registers every surface and loads without throwing', () => {
   const { ctx, services } = makeContext()
   apply(ctx)
   const names = services.tools.registered.map((t) => t.name).sort()
-  assert.deepEqual(names, ['tier_advisor', 'tier_configure', 'tier_escalate_effort', 'tier_review', 'tier_route', 'tier_status', 'tier_worker'])
+  assert.deepEqual(names, ['tier_advisor', 'tier_batch_cancel', 'tier_batch_status', 'tier_configure', 'tier_delegate', 'tier_escalate_effort', 'tier_review', 'tier_route', 'tier_status', 'tier_worker'])
   assert.deepEqual(services.commands.registered.map((c) => c.name).sort(), ['advisor', 'tier'])
   assert.equal(services.systemPrompt.sections.length, 1)
   assert.equal(services.systemPrompt.sections[0].name, 'tier-routing')
@@ -474,11 +482,365 @@ test('foreground tier_worker settles with the worker result', async () => {
   assert.equal(out.model, 'gpt-5.6-terra')
   assert.equal(services.subagents.started.length, 1)
   assert.equal(services.subagents.started[0].name, 'spawn')
+  assert.match(services.subagents.started[0].request.label, /^tier-worker:cheap:/)
   assert.deepEqual(services.subagents.started[0].request.agentOptions, {
     provider: 'cctq',
     model: 'gpt-5.6-terra',
     reasoningEffort: 'medium',
   })
+})
+
+
+test('tier_delegate starts role-based continuable children with explicit tiering', async () => {
+  const { ctx, services } = makeContext()
+  apply(ctx)
+  const main = makeAgent('main')
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const out = await delegate.execute({
+    tasks: [
+      { id: 'find-auth', role: 'explorer', task: 'Trace authentication entry points', readScope: ['src/auth/**'], acceptance: ['List the entry points'] },
+      { id: 'review-auth', role: 'analyst', task: 'Assess authorization cache risk', readScope: ['src/auth/**', 'src/cache/**'] },
+      { id: 'patch-tests', role: 'implementer', task: 'Add a regression test', readScope: ['tests/**'], writeScope: ['tests/auth/**'] },
+      { id: 'verify-auth', role: 'verifier', task: 'Validate the test matrix', readScope: ['tests/auth/**'] },
+    ],
+  }, { agent: main, signal: undefined })
+  assert.match(out.batchId, /^tier-batch-/)
+  assert.equal(out.children.length, 3)
+  assert.deepEqual(out.queued.map((child) => [child.taskId, child.tier]), [['verify-auth', 'strong']])
+  assert.deepEqual(out.rejected, [])
+  assert.deepEqual(out.children.map((child) => [child.taskId, child.tier]), [
+    ['find-auth', 'cheap'],
+    ['review-auth', 'strong'],
+    ['patch-tests', 'cheap'],
+  ])
+  assert.ok([...out.children, ...out.queued].every((child) => /^[0-9a-f-]{36}$/i.test(child.childId)), 'all nodes reserve stable UUIDs before admission')
+  assert.equal(services.subagents.continuableStarted.length, 3)
+  const explorer = services.subagents.continuableStarted[0]
+  const analyst = services.subagents.continuableStarted[1]
+  const implementer = services.subagents.continuableStarted[2]
+  assert.equal(explorer.provider, 'spawn')
+  assert.match(explorer.label, /^tier-delegate:cheap:explorer:find-auth:/)
+  assert.equal(explorer.request.parent, main)
+  assert.deepEqual(explorer.request.agentOptions, { provider: 'cctq', model: 'gpt-5.6-terra', reasoningEffort: 'medium', maxTokens: 16000 })
+  assert.deepEqual(analyst.request.agentOptions, { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoningEffort: 'max', maxTokens: 16000 })
+  assert.ok(explorer.request.toolFilter.allow.includes('read'))
+  assert.ok(!explorer.request.toolFilter.allow.includes('write'))
+  assert.ok(implementer.request.toolFilter.allow.includes('read'))
+  assert.ok(implementer.request.toolFilter.allow.includes('write'))
+  assert.ok(!implementer.request.toolFilter.allow.includes('pwsh'))
+  assert.equal(explorer.request.maxDepth, 1)
+  assert.equal(explorer.request.agentOptions.maxTokens, 16000)
+  assert.ok(explorer.request.prompt[0].text.includes('Read scope: src/auth/**'))
+  assert.ok(implementer.request.prompt[0].text.includes('Write scope: tests/auth/**'))
+})
+
+test('tier_delegate validates scopes and refuses invalid packets before creation', async () => {
+  const { ctx, services } = makeContext()
+  apply(ctx)
+  const main = makeAgent('main')
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  await assert.rejects(
+    delegate.execute({ tasks: [{ id: 'missing-scope', role: 'implementer', task: 'Change code' }] }, { agent: main, signal: undefined }),
+    /requires a non-empty writeScope/
+  )
+  await assert.rejects(
+    delegate.execute({ tasks: [
+      { id: 'first', role: 'implementer', task: 'Change one', writeScope: ['src/auth/**'] },
+      { id: 'second', role: 'implementer', task: 'Change two', writeScope: ['src/auth/token.ts'] },
+    ] }, { agent: main, signal: undefined }),
+    /writeScope conflict/
+  )
+  await assert.rejects(
+    delegate.execute({ tasks: [{ id: 'blocked', role: 'explorer', task: 'Inspect code', dependsOn: ['other'] }] }, { agent: main, signal: undefined }),
+    /automatic DAG scheduling is not available/
+  )
+  assert.equal(services.subagents.continuableStarted.length, 0)
+})
+
+
+test('tier_delegate canonicalizes parent path segments before checking writer conflicts', async () => {
+  const { ctx, services } = makeContext()
+  apply(ctx)
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  await assert.rejects(
+    delegate.execute({ tasks: [
+      { id: 'first', role: 'implementer', task: 'Change one', writeScope: ['src/../lib/**'] },
+      { id: 'second', role: 'implementer', task: 'Change two', writeScope: ['lib/config.js'] },
+    ] }, { agent: makeAgent('main'), signal: undefined }),
+    /writeScope conflict/
+  )
+  assert.equal(services.subagents.continuableStarted.length, 0)
+})
+
+test('tier_delegate rejects writer conflicts held by another active batch', async () => {
+  const { ctx, services } = makeContext()
+  apply(ctx)
+  const main = makeAgent('main')
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const first = await delegate.execute({
+    tasks: [{ id: 'first-writer', role: 'implementer', task: 'Change auth', writeScope: ['src/auth/**'] }],
+  }, { agent: main, signal: undefined })
+  await assert.rejects(
+    delegate.execute({
+      tasks: [{ id: 'second-writer', role: 'implementer', task: 'Change token', writeScope: ['src/auth/token.js'] }],
+    }, { agent: main, signal: undefined }),
+    /active batch.*first-writer/
+  )
+  const inbox = ctx.listeners['agent/inbox/inserted'][0]
+  inbox({ agent: main, message: { source: { kind: 'subagent-settled', senderSessionId: first.children[0].childId, summary: 'writer completed' } } })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const afterRelease = await delegate.execute({
+    tasks: [{ id: 'second-writer', role: 'implementer', task: 'Change token', writeScope: ['src/auth/token.js'] }],
+  }, { agent: main, signal: undefined })
+  assert.equal(afterRelease.children.length, 1)
+})
+
+
+test('tier_delegate children retain their explicit route and obey DeepSeek peak pauses', async () => {
+  const { ctx, services } = makeContext({
+    settings: {
+      peakScheduleEnabled: true,
+      peakScheduleAction: 'pause',
+      peakWindows: [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '23:59' }],
+    },
+  })
+  apply(ctx)
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const out = await delegate.execute({
+    tasks: [{ id: 'analyze', role: 'analyst', task: 'Assess a security boundary', readScope: ['src/auth/**'] }],
+  }, { agent: makeAgent('main'), signal: undefined })
+  // Use a fresh plugin instance to model cold resume: only the durable
+  // subagent descriptor, not the creator's in-memory route map, identifies it.
+  const resumed = makeContext({
+    settings: {
+      peakScheduleEnabled: true,
+      peakScheduleAction: 'pause',
+      peakWindows: [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '23:59' }],
+    },
+  })
+  apply(resumed.ctx)
+  const child = makeAgent(out.children[0].childId, 'subagent', { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoningEffort: 'max' })
+  child.session.id = child.id
+  child.session.events.push({
+    type: 'subagent/descriptor',
+    data: {
+      mode: 'continuable',
+      label: 'tier-delegate:strong:analyst:analyze: Assess a security boundary',
+      agentProvider: 'deepseek-official',
+      agentModel: 'deepseek-v4-pro',
+    },
+  })
+  const inbox = resumed.ctx.listeners['agent/inbox/inserted'][0]
+  inbox({ agent: child, message: { source: { kind: 'user' } } })
+  assert.equal(child.options.provider, 'deepseek-official', 'the durable role route wins over the ambient child policy')
+  assert.equal(child.options.model, 'deepseek-v4-pro')
+  let proceeded = false
+  const controller = new AbortController()
+  const preStep = resumed.ctx.listeners['agent/pre-step'][0]
+  const waiting = preStep({ agent: child, signal: controller.signal }, () => { proceeded = true; return 'entered' })
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.equal(proceeded, false, 'the strong DeepSeek child is paused during the configured peak window')
+  controller.abort()
+  assert.equal(await waiting, 'entered')
+  assert.equal(proceeded, true)
+})
+
+test('tier_delegate bounds concurrent continuable child creation and preserves partial failures', async () => {
+  const { ctx, services } = makeContext()
+  let active = 0
+  let peak = 0
+  let sequence = 0
+  services.subagents.startContinuable = async function (spec) {
+    this.continuableStarted.push(spec)
+    active += 1
+    peak = Math.max(peak, active)
+    const number = ++sequence
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    active -= 1
+    if (spec.label.includes(':fail:')) throw new Error('simulated child failure')
+    return { childId: 'bounded-' + number, messageId: 'message-' + number }
+  }
+  apply(ctx)
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const out = await delegate.execute({
+    tasks: [
+      { id: 'one', role: 'explorer', task: 'Inspect one' },
+      { id: 'fail', role: 'explorer', task: 'Inspect two' },
+      { id: 'three', role: 'explorer', task: 'Inspect three' },
+    ],
+    maxConcurrency: 2,
+  }, { agent: makeAgent('main'), signal: undefined })
+  assert.equal(peak, 2)
+  assert.equal(out.children.length, 2, JSON.stringify(out))
+  assert.deepEqual(out.rejected, [{ taskId: 'fail', reason: 'simulated child failure' }])
+})
+
+
+test('tier batches track settlement, admit queued work, and cancel only their own children', async () => {
+  const { ctx, services } = makeContext({ settings: { orchestrationMaxConcurrentChildren: 1, orchestrationStrongConcurrency: 1 } })
+  apply(ctx)
+  const main = makeAgent('main')
+  const other = makeAgent('other')
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const status = services.tools.registered.find((t) => t.name === 'tier_batch_status')
+  const cancel = services.tools.registered.find((t) => t.name === 'tier_batch_cancel')
+  const out = await delegate.execute({
+    tasks: [
+      { id: 'first', role: 'explorer', task: 'Inspect first' },
+      { id: 'second', role: 'explorer', task: 'Inspect second' },
+    ],
+  }, { agent: main, signal: undefined })
+  assert.equal(out.children.length, 1)
+  assert.equal(out.queued.length, 1)
+  const first = out.children[0]
+  const second = out.queued[0]
+  await assert.rejects(status.execute({ batchId: out.batchId }, { agent: other, signal: undefined }), /not found or is not owned/)
+  let snapshot = await status.execute({ batchId: out.batchId }, { agent: main, signal: undefined })
+  assert.deepEqual(snapshot.batches[0].nodes.map((node) => node.status), ['running', 'queued'])
+  const inbox = ctx.listeners['agent/inbox/inserted'][0]
+  inbox({ agent: main, message: { source: { kind: 'subagent-settled', senderSessionId: first.childId, summary: 'first completed' } } })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  snapshot = await status.execute({ batchId: out.batchId }, { agent: main, signal: undefined })
+  assert.deepEqual(snapshot.batches[0].nodes.map((node) => node.status), ['settled', 'running'])
+  assert.equal(snapshot.batches[0].nodes[0].summary, 'first completed')
+  assert.equal(services.subagents.continuableStarted.length, 2)
+  const cancellation = await cancel.execute({ batchId: out.batchId, taskIds: ['second'] }, { agent: main, signal: undefined })
+  assert.deepEqual(cancellation.cancelled, [{ taskId: 'second', childId: second.childId, status: 'cancel-requested' }])
+  assert.equal(services.subagents.interrupts.length, 1)
+  assert.equal(services.subagents.interrupts[0].childId, second.childId)
+  assert.equal(services.subagents.interrupts[0].authority.kind, 'ancestor')
+  inbox({ agent: main, message: { source: { kind: 'subagent-settled', senderSessionId: second.childId, summary: 'cancelled by parent' } } })
+  snapshot = await status.execute({ batchId: out.batchId }, { agent: main, signal: undefined })
+  assert.equal(snapshot.batches[0].nodes[1].status, 'cancelled')
+})
+
+test('tier orchestration budgets persist and reject disabled or over-budget delegation', async () => {
+  const { ctx, services } = makeContext()
+  apply(ctx)
+  const main = makeAgent('main')
+  const configure = services.tools.registered.find((t) => t.name === 'tier_configure')
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const configured = await configure.execute({
+    tier: 'cheap',
+    orchestrationEnabled: false,
+    orchestrationMaxTasksPerBatch: 2,
+    orchestrationMaxConcurrentChildren: 2,
+    orchestrationStrongConcurrency: 1,
+    orchestrationMaxTokensPerChild: 2048,
+    orchestrationTaskTimeoutMs: 1000,
+  }, { agent: main, signal: undefined })
+  assert.equal(configured.ok, true)
+  const patch = services.settings.updates.at(-1)
+  assert.equal(patch.orchestrationEnabled, false)
+  assert.equal(patch.orchestrationMaxTasksPerBatch, 2)
+  assert.equal(patch.orchestrationMaxConcurrentChildren, 2)
+  assert.equal(patch.orchestrationMaxTokensPerChild, 2048)
+  await assert.rejects(delegate.execute({ tasks: [{ id: 'one', role: 'explorer', task: 'Inspect' }] }, { agent: main, signal: undefined }), /orchestration is disabled/)
+  await configure.execute({ tier: 'cheap', orchestrationEnabled: true, sessionOnly: true }, { agent: main, signal: undefined })
+  await assert.rejects(delegate.execute({
+    tasks: [
+      { id: 'one', role: 'explorer', task: 'Inspect' },
+      { id: 'two', role: 'explorer', task: 'Inspect' },
+      { id: 'three', role: 'explorer', task: 'Inspect' },
+    ],
+  }, { agent: main, signal: undefined }), /between 1 and 2 task packets/)
+  await assert.rejects(delegate.execute({
+    tasks: [{ id: 'token-limit', role: 'explorer', task: 'Inspect', maxTokens: 4096 }],
+  }, { agent: main, signal: undefined }), /maxTokens must be an integer from 256 to 2048/)
+})
+
+
+test('tier_delegate times out child creation and releases the scheduler slot', async () => {
+  const { ctx, services } = makeContext({ settings: { orchestrationMaxConcurrentChildren: 1, orchestrationTaskTimeoutMs: 1000 } })
+  let calls = 0
+  services.subagents.startContinuable = function (spec) {
+    this.continuableStarted.push(spec)
+    calls += 1
+    if (calls === 1) return new Promise(() => {})
+    return Promise.resolve({ childId: spec.childId, messageId: 'message-' + calls })
+  }
+  apply(ctx)
+  const main = makeAgent('main')
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const status = services.tools.registered.find((t) => t.name === 'tier_batch_status')
+  const out = await delegate.execute({
+    tasks: [
+      { id: 'stuck-create', role: 'explorer', task: 'Never accepts', timeoutMs: 1000 },
+      { id: 'after-create-timeout', role: 'explorer', task: 'Runs after the slot is released', timeoutMs: 1000 },
+    ],
+  }, { agent: main, signal: undefined })
+  const snapshot = await status.execute({ batchId: out.batchId }, { agent: main, signal: undefined })
+  assert.deepEqual(snapshot.batches[0].nodes.map((node) => node.status), ['timed-out', 'running'])
+  assert.equal(services.subagents.continuableStarted.length, 2)
+  assert.match(snapshot.batches[0].nodes[0].error, /timed out after 1000ms/)
+})
+
+test('tier_delegate does not revive a child cancelled while creation is pending', async () => {
+  const { ctx, services } = makeContext({ settings: { orchestrationMaxConcurrentChildren: 1, orchestrationTaskTimeoutMs: 5000 } })
+  let resolveStart
+  services.subagents.startContinuable = function (spec) {
+    this.continuableStarted.push(spec)
+    return new Promise((resolve) => { resolveStart = resolve })
+  }
+  apply(ctx)
+  const main = makeAgent('main')
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const status = services.tools.registered.find((t) => t.name === 'tier_batch_status')
+  const cancel = services.tools.registered.find((t) => t.name === 'tier_batch_cancel')
+  const pending = delegate.execute({
+    tasks: [{ id: 'pending-create', role: 'explorer', task: 'Wait during creation', timeoutMs: 5000 }],
+  }, { agent: main, signal: undefined })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const before = await status.execute({}, { agent: main, signal: undefined })
+  const batchId = before.batches[0].batchId
+  assert.equal(before.batches[0].nodes[0].status, 'starting')
+  await cancel.execute({ batchId, taskIds: ['pending-create'] }, { agent: main, signal: undefined })
+  await pending
+  resolveStart({ childId: 'late-created-child', messageId: 'late-message' })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const after = await status.execute({ batchId }, { agent: main, signal: undefined })
+  assert.equal(after.batches[0].nodes[0].status, 'cancelled')
+  assert.equal(services.subagents.interrupts.at(-1).childId, 'late-created-child')
+})
+
+
+test('tier batch timeout interrupts its continuable child and preserves timed-out status', async () => {
+  const { ctx, services } = makeContext({ settings: { orchestrationMaxConcurrentChildren: 1, orchestrationTaskTimeoutMs: 1000 } })
+  apply(ctx)
+  const main = makeAgent('main')
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const status = services.tools.registered.find((t) => t.name === 'tier_batch_status')
+  const out = await delegate.execute({
+    tasks: [
+      { id: 'slow', role: 'explorer', task: 'Wait for timeout', timeoutMs: 1000 },
+      { id: 'after-timeout', role: 'explorer', task: 'Must remain queued', timeoutMs: 1000 },
+    ],
+  }, { agent: main, signal: undefined })
+  await new Promise((resolve) => setTimeout(resolve, 1010))
+  const snapshot = await status.execute({ batchId: out.batchId }, { agent: main, signal: undefined })
+  assert.equal(snapshot.batches[0].nodes[0].status, 'timed-out')
+  assert.equal(snapshot.batches[0].nodes[1].status, 'queued')
+  assert.equal(services.subagents.continuableStarted.length, 1, 'timed-out child retains its concurrency slot until settlement')
+  assert.match(snapshot.batches[0].nodes[0].error, /timed out after 1000ms/)
+  assert.equal(services.subagents.interrupts.at(-1).childId, out.children[0].childId)
+})
+
+test('tier batch status records fallback retries for an active delegated child', async () => {
+  const { ctx, services } = makeContext()
+  apply(ctx)
+  const main = makeAgent('main')
+  const delegate = services.tools.registered.find((t) => t.name === 'tier_delegate')
+  const status = services.tools.registered.find((t) => t.name === 'tier_batch_status')
+  const out = await delegate.execute({
+    tasks: [{ id: 'retry', role: 'explorer', task: 'Exercise fallback tracking' }],
+  }, { agent: main, signal: undefined })
+  const child = makeAgent(out.children[0].childId, 'subagent', { provider: 'cctq', model: 'gpt-5.6-terra', reasoningEffort: 'medium' })
+  child.session.id = child.id
+  const hook = ctx.listeners['agent/request-error'][0]
+  const result = await hook({ agent: child, failure: { status: 500, message: 'upstream unavailable' } }, () => ({ kind: 'next' }))
+  assert.deepEqual(result, { kind: 'retry' })
+  const snapshot = await status.execute({ batchId: out.batchId }, { agent: main, signal: undefined })
+  assert.equal(snapshot.batches[0].nodes[0].fallbacks, 1)
 })
 
 test('background tier_worker resolves a proper JobOutcome (v0.4.1 fix)', async () => {
@@ -511,6 +873,8 @@ test('tier_configure persists followSession and fallback chains by default', asy
   assert.equal(patch.strongFollowSession, true)
   assert.deepEqual(patch.cheapFallback, [{ provider: 'deepseek-official', model: 'deepseek-v4-flash', reasoningEffort: 'high' }])
   assert.equal(patch.subagentPolicy, 'inherit')
+  assert.equal(patch.peakScheduleScope, 'routed')
+  assert.deepEqual(patch.peakScheduleProviders, ['deepseek-official'])
   await configure.execute({ tier: 'strong', provider: 'opencode-go', model: 'deepseek-v4-pro', sessionOnly: true }, { agent: main, signal: undefined })
   assert.equal(services.settings.updates.length, 1, 'sessionOnly skipped persistence')
 })
@@ -577,6 +941,28 @@ test('/tier plan appends plan/mode to the session log when planMode is unreachab
   assert.deepEqual(appended[0].payload, { active: true })
 })
 
+test('/tier peak persists a session override and reports applicability', async () => {
+  const { ctx, services } = makeContext({ settings: {
+    peakScheduleEnabled: true,
+    peakScheduleScope: 'providers',
+    peakScheduleProviders: ['deepseek-official', 'relay-a'],
+  } })
+  apply(ctx)
+  const main = makeAgent('peak-command')
+  const cmd = services.commands.registered.find((entry) => entry.name === 'tier')
+  const off = await cmd.handler({ agent: main, rawInput: 'peak off', signal: undefined })
+  assert.equal(off.kind, 'success')
+  assert.ok(main.writes.some((entry) => entry.kind === 'tier/peak-schedule' && entry.payload.mode === 'off'))
+  const status = await cmd.handler({ agent: main, rawInput: 'peak status', signal: undefined })
+  assert.match(status.text, /mode=off; applies=false; providerEligible=true/)
+  const inherited = await cmd.handler({ agent: main, rawInput: 'peak inherit', signal: undefined })
+  assert.equal(inherited.kind, 'success')
+  const restored = makeAgent('peak-restored')
+  restored.session.events.push({ type: 'tier/peak-schedule', data: { mode: 'on' } })
+  const restoredStatus = await cmd.handler({ agent: restored, rawInput: 'peak status', signal: undefined })
+  assert.match(restoredStatus.text, /mode=on; applies=true/)
+})
+
 test('/tier status reports fallback chains and cheap effort', async () => {
   const { ctx, services } = makeContext()
   apply(ctx)
@@ -586,4 +972,88 @@ test('/tier status reports fallback chains and cheap effort', async () => {
   assert.ok(out.text.includes('fallback: deepseek-official/deepseek-v4-pro@max'), out.text)
   assert.ok(out.text.includes('fallback: deepseek-official/deepseek-v4-flash@high'), out.text)
   assert.ok(out.text.includes('fallback TTL: 300s'), out.text)
+})
+
+test('ordinary cheap child is covered by the deterministic guard', async () => {
+  const { ctx } = makeContext({ mode: 'strong', settings: { subagentPolicy: 'cheap' } })
+  apply(ctx)
+  const child = makeAgent('ordinary-cheap', 'subagent')
+  await ctx.listeners['agent/inbox/inserted'][0]({ agent: child })
+  const guard = ctx.listeners['tools/pre-execute'][0]
+  const denied = await guard({ agent: child, name: 'bash', arguments: { command: 'rm -rf /tmp/x' } }, async () => 'allowed')
+  assert.equal(denied.kind, 'deny')
+})
+
+test('worker descriptor closes first-turn guard gap and manual strong promotion allows retry', async () => {
+  const { ctx, services } = makeContext({ mode: 'strong' })
+  apply(ctx)
+  const child = makeAgent('worker-prepublish', 'subagent', { provider: 'cctq', model: 'gpt-5.6-terra', reasoningEffort: 'medium' })
+  child.session.events.push({ type: 'subagent/descriptor', data: { label: 'tier-worker:cheap: risky task' } })
+  const guard = ctx.listeners['tools/pre-execute'][0]
+  const denied = await guard({ agent: child, name: 'bash', arguments: { command: 'rm -rf /tmp/x' } }, async () => 'allowed')
+  assert.equal(denied.kind, 'deny')
+  const route = services.tools.registered.find((tool) => tool.name === 'tier_route')
+  const promoted = await route.execute({ tier: 'strong' }, { agent: child })
+  assert.equal(promoted.applied, 'strong')
+  const allowed = await guard({ agent: child, name: 'bash', arguments: { command: 'rm -rf /tmp/x' } }, async () => 'allowed')
+  assert.equal(allowed, 'allowed')
+})
+
+test('delegated role policy enforces read-only and implementer writeScope at runtime', async () => {
+  const { ctx, services } = makeContext()
+  apply(ctx)
+  const main = makeAgent('policy-parent')
+  const delegate = services.tools.registered.find((tool) => tool.name === 'tier_delegate')
+  const batch = await delegate.execute({ tasks: [
+    { id: 'inspect', role: 'explorer', task: 'Inspect auth', readScope: ['src/auth/**'] },
+    { id: 'patch', role: 'implementer', task: 'Patch auth', readScope: ['src/auth/**'], writeScope: ['src/auth/**'] },
+  ] }, { agent: main })
+  const inspectNode = batch.children.find((node) => node.taskId === 'inspect')
+  const patchNode = batch.children.find((node) => node.taskId === 'patch')
+  const explorer = makeAgent('explorer-policy', 'subagent', { cwd: 'E:/repo' })
+  explorer.session.id = inspectNode.childId
+  const implementer = makeAgent('implementer-policy', 'subagent', { cwd: 'E:/repo' })
+  implementer.session.id = patchNode.childId
+  const guard = ctx.listeners['tools/pre-execute'][0]
+  const readOnlyDeny = await guard({ agent: explorer, name: 'bash', arguments: { command: 'echo x > src/auth/a.js' } }, async () => 'allowed')
+  assert.equal(readOnlyDeny.kind, 'deny')
+  const inScope = await guard({ agent: implementer, name: 'edit', arguments: { file_path: 'E:/repo/src/auth/a.js' } }, async () => 'allowed')
+  assert.equal(inScope, 'allowed')
+  const readInScope = await guard({ agent: explorer, name: 'read', arguments: { file_path: 'src/auth/routes.js' } }, async () => 'allowed')
+  assert.equal(readInScope, 'allowed')
+  const readOutOfScope = await guard({ agent: explorer, name: 'read', arguments: { file_path: 'src/admin/routes.js' } }, async () => 'allowed')
+  assert.equal(readOutOfScope.kind, 'deny')
+  const implementerReadWriteScope = await guard({ agent: implementer, name: 'read', arguments: { file_path: 'src/auth/new-test.js' } }, async () => 'allowed')
+  assert.equal(implementerReadWriteScope, 'allowed')
+  const outOfScope = await guard({ agent: implementer, name: 'write', arguments: { file_path: 'E:/repo/src/admin/a.js' } }, async () => 'allowed')
+  assert.equal(outOfScope.kind, 'deny')
+  const shellDeny = await guard({ agent: implementer, name: 'pwsh', arguments: { command: 'Copy-Item a src/auth/a' } }, async () => 'allowed')
+  assert.equal(shellDeny.kind, 'deny')
+})
+
+test('unclassified recovered children fail closed when descriptors are missing or malformed', async () => {
+  const { ctx } = makeContext({ mode: 'strong' })
+  apply(ctx)
+  const guard = ctx.listeners['tools/pre-execute'][0]
+  for (const events of [[], [{ type: 'subagent/descriptor', data: { label: 'tier-delegate:broken' } }]]) {
+    const child = makeAgent('unclassified-' + events.length, 'subagent', { cwd: 'E:/repo' })
+    child.session.events.push(...events)
+    const localRead = await guard({ agent: child, name: 'read', arguments: { file_path: 'src/auth/a.js' } }, async () => 'allowed')
+    assert.equal(localRead.kind, 'deny')
+    assert.match(localRead.reason, /scope is unavailable/)
+    const shell = await guard({ agent: child, name: 'pwsh', arguments: { command: 'Get-ChildItem' } }, async () => 'allowed')
+    assert.equal(shell.kind, 'deny')
+    const routeMutation = await guard({ agent: child, name: 'tier_route', arguments: { tier: 'strong' } }, async () => 'allowed')
+    assert.equal(routeMutation.kind, 'deny')
+  }
+})
+
+test('child guard fails closed when classification throws', async () => {
+  const { ctx } = makeContext({ settings: { subagentPolicy: 'cheap' } })
+  apply(ctx)
+  const child = makeAgent('fail-closed-child', 'subagent')
+  const exec = { agent: child, name: 'bash', get arguments() { throw new Error('unreadable arguments') } }
+  const result = await ctx.listeners['tools/pre-execute'][0](exec, async () => 'allowed')
+  assert.equal(result.kind, 'deny')
+  assert.match(result.reason, /classification failed/)
 })

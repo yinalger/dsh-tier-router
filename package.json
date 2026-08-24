@@ -1,6 +1,6 @@
 {
   "name": "dsh-tier-router",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "description": "Tiered model routing for DeepSeek Harness (+ fallback chains + task-intensity effort): a strong tier for planning/architecture/review, a cheap tier for implementation, with plan-mode-aware auto routing, per-tier model fallback chains, task-intensity reasoning effort selection, advisor/review consultations, a high-impact escalation guard, failure auto-escalation, durable tier configuration, and subagent tiering.",
   "keywords": [
@@ -26,7 +26,7 @@
   ],
   "scripts": {
     "test": "node --test \"tests/**/*.test.mjs\"",
-    "check": "node --check lib/index.js && node --check lib/pure.js && node --check lib/preset-sync.js"
+    "check": "node --check lib/index.js && node --check lib/pure.js && node --check lib/preset-sync.js && node --check lib/orchestration/roles.js && node --check lib/orchestration/validation.js && node --check lib/orchestration/runtime.js && node --check lib/orchestration/tools.js && node --check lib/routing/runtime.js && node --check lib/routing/peak-schedule.js && node --check lib/safety/child-policy.js && node --check lib/tools/routing.js && node --check lib/tools/consultation.js && node --check lib/tools/worker.js && node --check lib/commands.js"
   },
   "dsh": {
     "bundle": {
@@ -46,8 +46,11 @@
     "node": "^22.19 || >=24"
   },
   "license": "MIT",
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.1.0-rc.8 <0.1.1-0 || >=0.1.1-0 <0.2.0-0"
+  },
   "devDependencies": {
-    "@deepseek-ai/dsh-tools": "0.1.0-rc.8",
+    "@deepseek-ai/dsh-tools": "0.1.1-rc.2",
     "@deepseek-ai/schemastery": "3.18.1"
   }
 }

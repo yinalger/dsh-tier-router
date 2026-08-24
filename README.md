@@ -1,14 +1,15 @@
 # dsh-tier-router — Tiered model routing for DeepSeek Harness
 
+[![version](https://img.shields.io/badge/version-0.5.1-blue.svg)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![dsh-plugin](https://img.shields.io/badge/dsh-plugin-ready-4B32C3)](https://github.com/topics/dsh-plugin)
 
-handles planning / architecture / review**, while a **cheap tier (deepseek-v4-flash by
-default) handles day-to-day implementation**, with per-tier fallback chains and
-task-intensity reasoning effort. Inspired by Claude Code's `/advisor`
-(consult a stronger model for hard decisions) and `opusplan` (strong model in plan mode,
-cheap model for execution), implemented on DeepSeek Harness through its official seams,
-with an escalation gate, failure auto-escalation, and subagent tiering on top.
+Route models by task difficulty: a **strong tier (deepseek-v4-pro by default) handles planning,
+architecture, and review**, while a **cheap tier (deepseek-v4-flash by default) handles routine
+implementation**. The plugin adds per-tier fallback chains, task-aware reasoning effort,
+deterministic safety gates, provider-aware peak scheduling, and bounded role-based orchestration.
+Its routing approach is inspired by Claude Code's advisor and plan/execute workflows and is
+implemented through DeepSeek Harness agent, command, tool, settings, and lifecycle APIs.
 
 English · [中文](README.zh.md)
 
@@ -23,10 +24,11 @@ flowchart LR
       HW --> API["api-proxy selection layer"]
       API --> STEP["each step's model = header tier"]
     end
-    subgraph child["Subagents (agent/request swap)"]
-      W["tier_worker dispatch"] -->|"agentOptions injection"| C["subagent"]
-      C --> AR["agent/request waterfall"]
-      AR -->|"swap provider/model per tier"| STEP2["subagent steps"]
+    subgraph child["Subagents (route reserved before first step)"]
+      W["tier_worker"] -->|"agentOptions + tier descriptor"| C["one-shot child"]
+      D["tier_delegate"] -->|"stable child ID + route policy"| CC["continuable child"]
+      C --> STEP2["subagent model step"]
+      CC --> STEP2
     end
     G["tools/pre-execute guard"] -.->|"cheap tier + high-impact pattern"| DENY["deny + escalation hint"]
     E["agent/error failures"] -.->|"within window"| ESC["temporary strong tier (TTL)"]
@@ -76,9 +78,15 @@ sequenceDiagram
   Configuration persists in the `tier-router` settings namespace and survives restarts
   (pass `sessionOnly: true` for a transient change).
 - **WebUI settings**: the Tier routing settings page configures providers, models,
-  reasoning effort, follow-session behavior, fallback chains, routing mode, and the
-  subagent policy. It uses the live model catalog when available and preserves custom
-  routes when it is not.
+  reasoning effort, follow-session behavior, fallback chains, routing mode, subagent policy,
+  and DeepSeek peak scheduling. It uses the live model catalog when available and preserves
+  custom routes when it is not.
+- **Provider-aware peak scheduling**: optionally waits before a model step until peak pricing
+  ends. The default provider list is `deepseek-official`, but WebUI can include exact IDs for
+  relays that follow the same pricing. It checks the actual provider on every step, so fallback
+  to a non-matching provider is not paused. Scope defaults to tier-routed sessions; an optional
+  providers scope applies to all matching-provider tier sessions. `/tier peak inherit|on|off`
+  persists a per-conversation override through the session event log.
 - **Per-tier fallback chains**: if the primary
   model is unavailable (unknown model, quota, rate limit, missing/invalid credential,
   server/transport error, or any status >= 500 failure), the router changes route at the
@@ -114,12 +122,122 @@ sequenceDiagram
   on a chosen tier (`agentOptions` model injection), with `outputSchema` (structured
   results), `toolFilter` (restrict worker tools), `maxDepth` (delegation-depth cap),
   `persona` (per-child persona) and `background` (run via the jobs service).
-  `/tier subagent <inherit|cheap|strong>` also routes ordinary `subagent` and
-  `subagent_fork` children before their first request; an automatic escalation remains
-  temporary and never permanently overrides an explicitly selected worker tier.
+- **Role-based parallel delegation**: `tier_delegate` runs independent continuable children as
+  `explorer`, `implementer`, `analyst`, or `verifier`, with explicit model tiers, scopes,
+  acceptance criteria, concurrency budgets, and lifecycle controls. See [Orchestration](#orchestration)
+  for the references, role boundaries, task contract, and deterministic safety model.
 - **Escalation rules injected into the system prompt**: ambiguity unresolved,
   architecture / security / data integrity, two failed attempts, high-risk completion —
   the model is guided to call `tier_advisor` / `tier_review` at decision points.
+
+## Orchestration
+
+`tier_delegate` uses manager-style orchestration: the parent decomposes work, sends independent
+bounded packets to specialized children, and remains responsible for synthesis and final decisions.
+Children do not delegate further and are not peers negotiating a shared plan.
+
+### References
+
+The design adapts common ideas from these agent systems without copying their runtime model:
+
+| Reference | Adopted idea | Project-specific adaptation |
+| --- | --- | --- |
+| [OpenAI Agents orchestration](https://developers.openai.com/api/docs/guides/agents/orchestration) | Manager-led workers and explicit handoffs | The parent retains ownership; children return evidence rather than transferring control |
+| [Claude Code subagents](https://code.claude.com/docs/en/sub-agents) | Focused role instructions and restricted tool sets | Tool filters are backed by a deterministic pre-execute guard, not prompt compliance alone |
+| [CrewAI effective agents](https://docs.crewai.com/en/guides/agents/crafting-effective-agents) | Separate role, goal, working method, and expected output | Each role has a fixed workflow, stop condition, and evidence-oriented output contract |
+
+### Design
+
+1. **Delegate only independent work.** Dependencies are rejected until DAG scheduling exists; overlapping writer scopes are rejected across both the requested batch and active batches.
+2. **Use the cheapest suitable tier.** Factual exploration and bounded implementation default to `cheap`; complex analysis and independent verification default to `strong`.
+3. **Make authority explicit.** Every packet declares an objective, role, optional `readScope`, implementer `writeScope`, acceptance criteria, token budget, and timeout.
+4. **Separate implementation from verification.** A verifier treats upstream summaries as claims and independently checks the affected scope and existing validation evidence.
+5. **Enforce policy outside the prompt.** Role tool allowlists, local path scopes, writer collision admission, cold-recovery denial, and lifecycle ownership are deterministic runtime checks.
+6. **Keep the parent accountable.** Child reports are evidence for the parent; they do not constitute automatic merge, approval, or final user-facing conclusions.
+
+### Role Matrix
+
+| Role | Default tier | Primary responsibility | File authority | Required result | Use when |
+| --- | --- | --- | --- | --- | --- |
+| `explorer` | `cheap` | Map files, entry points, callers, state transitions, tests, and configuration facts | Read-only; declared local `readScope` when provided | Facts, `path:line` evidence, affected components, unknowns, follow-ups | The parent needs a factual code map before deciding |
+| `implementer` | `cheap` | Apply one bounded change using existing project patterns | `write`/`edit` only inside `writeScope`; can read `readScope + writeScope` | Changed files, behavior change, validation run, failed checks, remaining work, rollback risks | A self-contained change has a non-overlapping write scope |
+| `analyst` | `strong` | Explain root cause or evaluate design alternatives and tradeoffs | Read-only; declared local `readScope` when provided | Hypotheses, evidence for/against, alternatives, recommendation, unresolved risks | The question requires reasoning rather than file discovery |
+| `verifier` | `strong` | Independently assess whether claims and acceptance criteria are supported | Read-only; no shell commands; inspects code and existing validation evidence | `pass`, `pass-with-risk`, `fail`, or `blocked`, plus findings and required fixes | Implementation claims need an independent final check |
+
+### Task Contract and Safety
+
+A task packet has this shape:
+
+```json
+{
+  "id": "verify-auth",
+  "role": "verifier",
+  "task": "Check the authentication regression fix",
+  "readScope": ["lib/auth/**", "tests/auth/**"],
+  "acceptance": ["Confirm the failing path is covered", "List unverified claims"],
+  "maxTokens": 16000,
+  "timeoutMs": 900000
+}
+```
+
+- Omitting `readScope` preserves workspace-wide local reads for compatibility; `readScope: []` disables local reads.
+- An implementer's effective read scope includes its `writeScope`. Only implementers receive `write` and `edit`.
+- Local `read`, `grep`, `glob`, and image paths are checked against scope. Parent traversal and symlink/Windows-junction traversal are denied.
+- HTTP(S) images and durable uploaded-image references are external inputs outside local `readScope`; `file:` URLs and malformed attachment-like strings remain local.
+- Role children cannot use shell, unknown tools, `tier_route`, or `tier_escalate_effort`. A verifier therefore inspects existing command/test evidence rather than claiming to run it.
+- Missing, malformed, or unrecoverable child descriptors fail closed. The parent must re-dispatch with a valid role and scope.
+- `tier_batch_status` reports lifecycle and fallback state; `tier_batch_cancel` can cancel only work owned by the calling parent.
+
+### Capability Coverage
+
+**Available now**
+
+- Role/task contracts, four built-in roles, continuable children, bounded parallel admission, and stable child IDs.
+- Writer-collision checks, batch lifecycle, status/cancel tools, concurrency/token/timeout budgets, and fallback diagnostics.
+- Deterministic path/tool guards, fail-closed child recovery, and provider-aware scheduling.
+
+**Not included**
+
+- Automatic dependency graphs, cross-process batch recovery, sibling messaging, and versioned artifact exchange.
+- Git worktree/integration automation, Council voting, custom roles, automatic role/tier selection, and historical cost/success estimation.
+
+## Peak Scheduling
+
+Peak scheduling is evaluated before each model step instead of being permanently attached to a
+conversation. A fallback can therefore enter or leave scheduling as its actual provider changes.
+
+### Decision Order
+
+1. Peak scheduling must be globally enabled and the current time must be inside a configured peak window.
+2. The step's actual provider must exactly match an entry in `peakScheduleProviders`.
+3. `/tier peak off` disables waiting for the current conversation; `/tier peak on` enables it for an eligible provider.
+4. With `inherit`, `peakScheduleScope=routed` requires Tier Router ownership, while `providers` accepts every matching-provider Tier session.
+
+Session overrides are stored as `tier/peak-schedule` events, so they survive conversation reloads.
+Outside a configured peak window, every session continues immediately.
+
+### Session Matrix
+
+The matrix assumes `deepseek-official` is selected in `peakScheduleProviders` and the default
+`routed` scope is active unless the row contains an explicit session override.
+
+| Session type | Actual provider | Wait? |
+| --- | --- | --- |
+| `tier auto/strong/cheap` | `deepseek-official` | Yes |
+| `tier auto/strong/cheap` | Other provider | No |
+| `tier off` | `deepseek-official` | No |
+| Delegated main | `deepseek-official` | No |
+| `tier_worker` / delegate child | `deepseek-official` | Yes |
+| Manually selected DeepSeek, unmanaged by Tier Router | `deepseek-official` | No |
+| Any session with `/tier peak on` | `deepseek-official` | Yes |
+| Any session with `/tier peak off` | Any provider | No |
+
+### Configuration
+
+- WebUI configures the global enable switch, `routed | providers` scope, exact provider IDs, action, timezone, and peak windows.
+- Provider IDs are exact matches; add relays only when they follow the same pricing schedule.
+- `/tier peak status` shows the current conversation override and eligibility.
+- `/tier peak inherit|on|off` changes only the current conversation.
 
 ## Installation
 
@@ -162,7 +280,8 @@ and `npm pack` ships a clean tarball (lib + patch + preset + README/LICENSE).
    - both tiers with their provider/model/effort,
    - a non-empty `diag:` line with live counters.
 4. The `tier_status`, `tier_route`, `tier_configure`, `tier_advisor`,
-   `tier_review`, and `tier_worker` tools must be callable in that session.
+   `tier_review`, `tier_worker`, `tier_delegate`, `tier_batch_status`, and
+   `tier_batch_cancel` tools must be callable in that session.
 5. While executing on the cheap tier, a high-impact command (e.g. `rm -rf`,
    `sudo …`) must be denied by the guard with an escalation hint.
 6. `/tier set strong <provider> <model> [effort]` must reply `Saved to
@@ -187,6 +306,7 @@ If `/tier status` is unavailable, the row is missing from the session's preset
 /tier set <strong|cheap> <provider> <model> [effort]
 /tier subagent <inherit|cheap|strong>       # policy used to classify subagent execution (guard)
 /tier review <focus>                        # strong-tier review
+/tier peak <status|inherit|on|off>             # inspect or override peak scheduling for this session
 ```
 
 Sample output (`/tier status`):
@@ -210,7 +330,10 @@ Tiered model routing
 | `tier_review` | Strong-tier review: change set + validation results -> verdict with ranked issues |
 | `tier_route` | Set **this session's** tier (strong/cheap/auto/delegated/off, optionally persisted) |
 | `tier_configure` | Reconfigure either tier's provider/model/effort and the subagent policy |
-| `tier_worker` | Dispatch a bounded task packet to a subagent on a chosen tier; supports outputSchema / toolFilter / maxDepth / persona |
+| `tier_worker` | Dispatch a bounded task packet to a one-shot subagent on a chosen tier; supports outputSchema / toolFilter / maxDepth / persona |
+| `tier_delegate` | Create a tracked batch of role-based continuable children; applies admission, token, and timeout budgets |
+| `tier_batch_status` | Inspect caller-owned batch/node lifecycle, routes, timing, summaries, errors, and fallback count |
+| `tier_batch_cancel` | Cancel queued nodes or asynchronously interrupt running caller-owned children |
 | `tier_status` | Read-only diagnostics: global & session tiers, escalation state, listener counters, effective tier |
 
 ## Configuration
@@ -232,8 +355,8 @@ constants; configurable in a later version.
 ## Tests
 
 ```sh
-npm test        # node:test — 20 cases: guard positive/negative matrix, tier decision precedence, per-session overrides
-npm run check   # syntax check for lib/index.js and lib/pure.js
+npm test        # node:test — 122 cases: routing, child safety, guard, fallback, peak scheduling, orchestration, packaging, and runtime smoke coverage
+npm run check   # syntax check for the entry point and every lib runtime/adapter module
 ```
 
 Verified in live multi-round sessions (dynamic-plugin form):
