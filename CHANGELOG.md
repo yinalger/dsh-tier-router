@@ -2,6 +2,36 @@
 
 All notable changes to dsh-tier-router are documented here.
 
+## [Unreleased] - 2026-08-25
+
+### Fixed
+- **Delegated-session tool access**: normal tool calls no longer fail when DSH
+  freezes their arguments and the caller redundantly supplies the current
+  `workspace-write` sandbox mode. The plugin now replaces that frozen argument
+  snapshot with a normalized copy while preserving genuine wider escalations.
+- **Native subagents and implementers**: ordinary DSH subagents retain the host
+  sandbox policy; only `tier_delegate` role children receive tier restrictions.
+  Implementer personas now correctly report validation commands for the parent
+  to run instead of claiming shell access they do not have.
+- **Recovered delegated scope (P0)**: continuable descriptors persist the
+  validated effective read scope (`readScope` plus `writeScope`). A cold plugin
+  recovery now restores the original least-privilege policy rather than falling
+  back to workspace-wide reads when `readScope` was omitted.
+- **Deterministic edit-before-read guard (P1)**: implementers must successfully
+  target the exact same local file with `read` before `edit` or `write`; prompt
+  guidance alone is no longer the only enforcement.
+- **Delegated session model settings**: an absent or unsupported
+  `reasoningEffort` is no longer silently replaced with `high`, preventing a
+  session-selected model from receiving an invalid reasoning parameter.
+
+### Changed
+- Added regression coverage for frozen DSH tool arguments, native children,
+  descriptor cold recovery, exact-file read-before-write enforcement, and
+  session-selected reasoning effort handling.
+- Ignored local orchestration planning/progress and peak-scheduling design
+  notes (`TIER_ORCHESTRATION_PLAN.md`, `TIER_ORCHESTRATION_PROGRESS.md`, and
+  `PEAK_SCHEDULING_OPTIMIZATION.md`).
+
 ## [0.5.1] - 2026-08-24
 
 ### Added

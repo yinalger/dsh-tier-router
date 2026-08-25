@@ -25,6 +25,16 @@ test('orchestration validation applies role defaults and canonicalizes path scop
   assert.equal(task.timeoutMs, 900000)
 })
 
+test('orchestration validation normalizes a non-empty acceptance string', () => {
+  const [task] = validateDelegationTasks([{ id: 'inspect', role: 'explorer', task: 'Inspect routing', acceptance: 'cite evidence' }], limits)
+  assert.deepEqual(task.acceptance, ['cite evidence'])
+})
+
+test('orchestration validation rejects empty or invalid acceptance values clearly', () => {
+  assert.throws(() => validateDelegationTasks([{ id: 'empty', role: 'explorer', task: 'Inspect', acceptance: '  ' }], limits), /acceptance.*array or a non-empty string/)
+  assert.throws(() => validateDelegationTasks([{ id: 'invalid', role: 'explorer', task: 'Inspect', acceptance: 42 }], limits), /acceptance.*array or a non-empty string/)
+})
+
 test('role contracts define distinct methods, stop conditions, and outputs', () => {
   assert.match(ROLE_DEFINITIONS.explorer.persona, /factual map/)
   assert.match(ROLE_DEFINITIONS.explorer.persona, /unknowns/)

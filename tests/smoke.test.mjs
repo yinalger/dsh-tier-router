@@ -123,6 +123,12 @@ test('apply() registers every surface and loads without throwing', () => {
   assert.equal(services.systemPrompt.sections.length, 1)
   assert.equal(services.systemPrompt.sections[0].name, 'tier-routing')
   assert.ok(services.systemPrompt.sections[0].text().includes('Tiered model routing'))
+  const prompt = services.systemPrompt.sections[0].text()
+  assert.match(prompt, /ordinary `bash`, `pwsh`, `read`, `write`, and `edit` calls, omit `sandbox_permissions` and `justification`/)
+  assert.match(prompt, /only after the tool result explicitly reports a sandbox denial/)
+  assert.match(prompt, /at most once with a strictly wider sandbox mode/)
+  assert.match(prompt, /provide a non-empty one-sentence justification/)
+  assert.match(prompt, /Never preemptively escalate, retry the same mode, or send either field alone/)
   assert.ok(services.jobs.controllers.includes('tier-worker'), 'jobs controller attached')
   assert.ok(services.settings.scope, 'settings scope created')
   for (const event of ['agent/inbox/inserted', 'session/event', 'agent/error', 'agent/request-error', 'tools/pre-execute']) {
@@ -147,7 +153,7 @@ test('inbox routing updates agent options before a first request is assembled', 
   for (const fn of ctx.listeners['agent/inbox/inserted']) {
     fn({ agent: main, message: { source: { kind: 'user' }, content: [] } })
   }
-  assert.deepEqual(main.options, { provider: 'cctq', model: 'gpt-5.6-terra', reasoningEffort: 'max' })
+  assert.deepEqual(main.options, { provider: 'cctq', model: 'gpt-5.6-terra', reasoningEffort: 'medium' })
 })
 
 test('tier_route applies per-session mode and writes the session header', async () => {
@@ -1017,8 +1023,16 @@ test('delegated role policy enforces read-only and implementer writeScope at run
   const guard = ctx.listeners['tools/pre-execute'][0]
   const readOnlyDeny = await guard({ agent: explorer, name: 'bash', arguments: { command: 'echo x > src/auth/a.js' } }, async () => 'allowed')
   assert.equal(readOnlyDeny.kind, 'deny')
+  const readBeforeEdit = await guard({ agent: implementer, name: 'edit', arguments: { file_path: 'E:/repo/src/auth/a.js' } }, async () => 'allowed')
+  assert.equal(readBeforeEdit.kind, 'deny')
+  assert.match(readBeforeEdit.reason, /must first call read on this exact file/)
+  assert.equal(await guard({ agent: implementer, name: 'read', arguments: { file_path: 'E:/repo/src/auth/a.js' } }, async () => 'allowed'), 'allowed')
   const inScope = await guard({ agent: implementer, name: 'edit', arguments: { file_path: 'E:/repo/src/auth/a.js' } }, async () => 'allowed')
   assert.equal(inScope, 'allowed')
+  const writeBeforeRead = await guard({ agent: implementer, name: 'write', arguments: { file_path: 'E:/repo/src/auth/new.js' } }, async () => 'allowed')
+  assert.equal(writeBeforeRead.kind, 'deny')
+  assert.equal(await guard({ agent: implementer, name: 'read', arguments: { file_path: 'E:/repo/src/auth/new.js' } }, async () => 'allowed'), 'allowed')
+  assert.equal(await guard({ agent: implementer, name: 'write', arguments: { file_path: 'E:/repo/src/auth/new.js' } }, async () => 'allowed'), 'allowed')
   const readInScope = await guard({ agent: explorer, name: 'read', arguments: { file_path: 'src/auth/routes.js' } }, async () => 'allowed')
   assert.equal(readInScope, 'allowed')
   const readOutOfScope = await guard({ agent: explorer, name: 'read', arguments: { file_path: 'src/admin/routes.js' } }, async () => 'allowed')
@@ -1031,21 +1045,101 @@ test('delegated role policy enforces read-only and implementer writeScope at run
   assert.equal(shellDeny.kind, 'deny')
 })
 
-test('unclassified recovered children fail closed when descriptors are missing or malformed', async () => {
+test('delegated main allows small direct writes while implementer scope remains enforced', async () => {
+  const { ctx, services } = makeContext({ mode: 'delegated' })
+  apply(ctx)
+  const main = makeAgent('delegated-manager')
+  const guard = ctx.listeners['tools/pre-execute'][0]
+  for (const name of ['edit', 'write']) {
+    const allowed = await guard({ agent: main, name, arguments: { file_path: 'src/auth/routes.js' } }, async () => 'allowed')
+    assert.equal(allowed, 'allowed')
+  }
+  assert.equal(await guard({ agent: main, name: 'read', arguments: { file_path: 'src/auth/routes.js' } }, async () => 'allowed'), 'allowed')
+
+  const delegate = services.tools.registered.find((tool) => tool.name === 'tier_delegate')
+  const batch = await delegate.execute({ tasks: [
+    { id: 'patch-auth', role: 'implementer', task: 'Patch auth routes', readScope: ['src/auth/**'], writeScope: ['src/auth/**'] },
+  ] }, { agent: main })
+  const implementer = makeAgent('delegated-implementer', 'subagent', { cwd: 'E:/repo' })
+  implementer.session.id = batch.children[0].childId
+  assert.equal(await guard({ agent: implementer, name: 'read', arguments: { file_path: 'src/auth/routes.js' } }, async () => 'allowed'), 'allowed')
+  assert.equal(await guard({ agent: implementer, name: 'edit', arguments: { file_path: 'src/auth/routes.js' } }, async () => 'allowed'), 'allowed')
+})
+
+test('tier_delegate persists an implementer effective read scope for cold recovery', async () => {
+  const { ctx, services } = makeContext()
+  apply(ctx)
+  const main = makeAgent('scope-parent')
+  const delegate = services.tools.registered.find((tool) => tool.name === 'tier_delegate')
+  const batch = await delegate.execute({ tasks: [
+    { id: 'patch-auth', role: 'implementer', task: 'Patch auth', writeScope: ['src/auth/**'] },
+  ] }, { agent: main })
+  const spec = services.subagents.continuableStarted[0]
+  const resumed = makeContext()
+  apply(resumed.ctx)
+  const child = makeAgent(batch.children[0].childId, 'subagent', { cwd: 'E:/repo', provider: 'cctq', model: 'gpt-5.6-terra', reasoningEffort: 'medium' })
+  child.session.id = child.id
+  child.session.events.push({ type: 'subagent/descriptor', data: { label: spec.label, agentProvider: 'cctq', agentModel: 'gpt-5.6-terra' } })
+  const guard = resumed.ctx.listeners['tools/pre-execute'][0]
+  const outside = await guard({ agent: child, name: 'read', arguments: { file_path: 'src/admin/routes.js' } }, async () => 'allowed')
+  assert.equal(outside.kind, 'deny')
+  assert.equal(await guard({ agent: child, name: 'read', arguments: { file_path: 'src/auth/routes.js' } }, async () => 'allowed'), 'allowed')
+})
+
+test('sandbox arguments normalize same-mode and empty ordinary calls without touching wider escalation', async () => {
+  const { ctx } = makeContext()
+  apply(ctx)
+  const main = makeAgent('sandbox-normalizer')
+  main.session.events.push({ type: 'sandbox/mode', data: { mode: 'workspace-write' } })
+  const guard = ctx.listeners['tools/pre-execute'][0]
+  const calls = [
+    ['bash', { command: 'echo ok', sandbox_permissions: 'workspace-write', justification: 'same mode' }],
+    ['pwsh', { command: 'Write-Output ok', sandbox_permissions: 'workspace-write', justification: 'same mode' }],
+    ['read', { file_path: 'src/a.js', sandbox_permissions: 'workspace-write', justification: 'same mode' }],
+    ['edit', { file_path: 'src/a.js', sandbox_permissions: 'workspace-write', justification: 'same mode' }],
+    ['write', { file_path: 'src/a.js', sandbox_permissions: 'workspace-write', justification: 'same mode' }],
+  ]
+  for (const [name, arguments_] of calls) {
+    const exec = { agent: main, name, arguments: Object.freeze(arguments_) }
+    const result = await guard(exec, async () => 'allowed')
+    assert.equal(result, 'allowed')
+    assert.equal('sandbox_permissions' in exec.arguments, false)
+    assert.equal('justification' in exec.arguments, false)
+    assert.notEqual(exec.arguments, arguments_, 'the frozen source snapshot is replaced, not mutated')
+  }
+  const ordinary = { file_path: 'src/a.js', justification: '' }
+  const ordinaryExec = { agent: main, name: 'read', arguments: Object.freeze(ordinary) }
+  assert.equal(await guard(ordinaryExec, async () => 'allowed'), 'allowed')
+  assert.equal('justification' in ordinaryExec.arguments, false)
+  assert.notEqual(ordinaryExec.arguments, ordinary, 'empty justification also replaces a frozen snapshot')
+
+  const wider = { command: 'echo approved', sandbox_permissions: 'danger-full-access', justification: 'needs access outside workspace' }
+  assert.equal(await guard({ agent: main, name: 'bash', arguments: wider }, async () => 'allowed'), 'allowed')
+  assert.equal(wider.sandbox_permissions, 'danger-full-access')
+  assert.equal(wider.justification, 'needs access outside workspace')
+
+  const deniedContext = { command: 'echo denied', sandbox_permissions: 'workspace-write', justification: 'retry after denial' }
+  assert.equal(await guard({ agent: main, name: 'bash', arguments: deniedContext, sandboxDenied: true }, async () => 'allowed'), 'allowed')
+  assert.equal(deniedContext.sandbox_permissions, 'workspace-write')
+  assert.equal(deniedContext.justification, 'retry after denial')
+})
+
+test('native children retain the host sandbox while malformed tier-delegate descriptors fail closed', async () => {
   const { ctx } = makeContext({ mode: 'strong' })
   apply(ctx)
   const guard = ctx.listeners['tools/pre-execute'][0]
-  for (const events of [[], [{ type: 'subagent/descriptor', data: { label: 'tier-delegate:broken' } }]]) {
-    const child = makeAgent('unclassified-' + events.length, 'subagent', { cwd: 'E:/repo' })
-    child.session.events.push(...events)
-    const localRead = await guard({ agent: child, name: 'read', arguments: { file_path: 'src/auth/a.js' } }, async () => 'allowed')
-    assert.equal(localRead.kind, 'deny')
-    assert.match(localRead.reason, /scope is unavailable/)
-    const shell = await guard({ agent: child, name: 'pwsh', arguments: { command: 'Get-ChildItem' } }, async () => 'allowed')
-    assert.equal(shell.kind, 'deny')
-    const routeMutation = await guard({ agent: child, name: 'tier_route', arguments: { tier: 'strong' } }, async () => 'allowed')
-    assert.equal(routeMutation.kind, 'deny')
-  }
+  const nativeChild = makeAgent('native-child', 'subagent', { cwd: 'E:/repo' })
+  assert.equal(await guard({ agent: nativeChild, name: 'read', arguments: { file_path: 'src/auth/a.js' } }, async () => 'allowed'), 'allowed')
+  assert.equal(await guard({ agent: nativeChild, name: 'pwsh', arguments: { command: 'Get-ChildItem' } }, async () => 'allowed'), 'allowed')
+  assert.equal(await guard({ agent: nativeChild, name: 'tier_route', arguments: { tier: 'strong' } }, async () => 'allowed'), 'allowed')
+
+  const malformedRoleChild = makeAgent('malformed-role-child', 'subagent', { cwd: 'E:/repo' })
+  malformedRoleChild.session.events.push({ type: 'subagent/descriptor', data: { label: 'tier-delegate:cheap:implementer:patch: malformed' } })
+  const localRead = await guard({ agent: malformedRoleChild, name: 'read', arguments: { file_path: 'src/auth/a.js' } }, async () => 'allowed')
+  assert.equal(localRead.kind, 'deny')
+  assert.match(localRead.reason, /scope is unavailable/)
+  const shell = await guard({ agent: malformedRoleChild, name: 'pwsh', arguments: { command: 'Get-ChildItem' } }, async () => 'allowed')
+  assert.equal(shell.kind, 'deny')
 })
 
 test('child guard fails closed when classification throws', async () => {
